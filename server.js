@@ -1,57 +1,52 @@
-// WebTV mail server. Needs the environment variable DATABASE_URL (Postgres).
+// WebTV mail server, no database.
 const http = require('http');
 const crypto = require('crypto');
-const { Pool } = require('pg');
 
 const DOMAIN = 'webtv.net';
 const MAX_BODY = 64 * 1024;   // largest accepted request
 const MAX_PENDING = 200;      // waiting messages per mailbox
 const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-if (!process.env.DATABASE_URL) { console.error('DATABASE_URL is missing'); process.exit(1); }
-const db = new Pool({ connectionString: process.env.DATABASE_URL });
-db.on('error', e => console.error('database:', e.message));
+// Everything is kept in memory: it is lost whenever the server sleeps, restarts or is redeployed.
+const users = new Map();   // name -> key hash
+let messages = [];         // waiting messages
+const MAX_TOTAL = 2000;
 
 const hash = key => crypto.createHash('sha256').update(key).digest('hex');
 const fail = (status, error) => Object.assign(new Error(error), { status });
 
-async function auth(user, key) {
-  const r = await db.query('SELECT key_hash FROM users WHERE name=$1', [user]);
-  if (!r.rows.length || r.rows[0].key_hash !== hash(String(key))) throw fail(403, 'Not registered');
+// An unknown name is claimed by the first key that uses it (also after a restart).
+function auth(user, key) {
+  if (!NAME.test(user) || typeof key !== 'string' || key.length < 16) throw fail(400, 'Bad name or key');
+  if (!users.has(user)) users.set(user, hash(key));
+  if (users.get(user) !== hash(key)) throw fail(409, 'This address is taken');
 }
 
 const routes = {
-  async '/register'({ user, key }) {
-    if (!NAME.test(user) || typeof key !== 'string' || key.length < 16) throw fail(400, 'Bad name or key');
-    await db.query('INSERT INTO users(name,key_hash) VALUES($1,$2) ON CONFLICT (name) DO NOTHING', [user, hash(key)]);
-    const r = await db.query('SELECT key_hash FROM users WHERE name=$1', [user]);
-    if (r.rows[0].key_hash !== hash(key)) throw fail(409, 'This address is taken');
+  '/register'({ user, key }) {
+    auth(user, key);
     return {};
   },
 
-  async '/send'({ from, key, to, subject, body }) {
-    await auth(from, key);
+  '/send'({ from, key, to, subject, body }) {
+    auth(from, key);
     if (!NAME.test(to)) throw fail(400, 'Bad address');
-    if (!(await db.query('SELECT 1 FROM users WHERE name=$1', [to])).rows.length) throw fail(404, 'No such address');
-    const count = await db.query('SELECT count(*)::int AS n FROM messages WHERE recipient=$1', [to]);
-    if (count.rows[0].n >= MAX_PENDING) throw fail(429, 'That mailbox is full');
+    if (messages.filter(m => m.to === to).length >= MAX_PENDING || messages.length >= MAX_TOTAL) throw fail(429, 'That mailbox is full');
     const id = crypto.randomUUID(), date = Date.now();
-    await db.query('INSERT INTO messages(id,sender,recipient,subject,body,date) VALUES($1,$2,$3,$4,$5,$6)',
-      [id, from, to, String(subject || '(no subject)').slice(0, 200), String(body || '').slice(0, 20000), date]);
+    messages.push({ id, from, to, subject: String(subject || '(no subject)').slice(0, 200), body: String(body || '').slice(0, 20000), date });
     return { id, date };
   },
 
-  async '/pending'({ user, key }) {
-    await auth(user, key);
-    const r = await db.query('SELECT * FROM messages WHERE recipient=$1 ORDER BY date LIMIT 100', [user]);
-    return { messages: r.rows.map(m => ({ id: m.id, from: `${m.sender}@${DOMAIN}`, to: `${m.recipient}@${DOMAIN}`,
-      subject: m.subject, body: m.body, date: Number(m.date) })) };
+  '/pending'({ user, key }) {
+    auth(user, key);
+    return { messages: messages.filter(m => m.to === user).slice(0, 100)
+      .map(m => ({ ...m, from: `${m.from}@${DOMAIN}`, to: `${m.to}@${DOMAIN}` })) };
   },
 
-  async '/ack'({ user, key, ids }) {
-    await auth(user, key);
+  '/ack'({ user, key, ids }) {
+    auth(user, key);
     if (!Array.isArray(ids)) throw fail(400, 'Bad ids');
-    await db.query('DELETE FROM messages WHERE recipient=$1 AND id = ANY($2::text[])', [user, ids.map(String)]);
+    messages = messages.filter(m => m.to !== user || !ids.includes(m.id));
     return {};
   }
 };
@@ -89,12 +84,5 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-(async () => {
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS users(name text PRIMARY KEY, key_hash text NOT NULL);
-    CREATE TABLE IF NOT EXISTS messages(id text PRIMARY KEY, sender text NOT NULL, recipient text NOT NULL,
-      subject text NOT NULL, body text NOT NULL, date bigint NOT NULL);
-    CREATE INDEX IF NOT EXISTS messages_recipient ON messages(recipient);`);
-  const port = process.env.PORT || 3000;
-  server.listen(port, () => console.log('WebTV mail server on port ' + port));
-})().catch(e => { console.error(e); process.exit(1); });
+const port = process.env.PORT || 3000;
+server.listen(port, () => console.log('WebTV mail server on port ' + port));
